@@ -21,13 +21,12 @@ if (-not $pyExe) {
 & $pyExe -m pip install --quiet boto3 *> $null
 Write-Host "[OK] Using Python: $pyExe" -ForegroundColor Green
 
-Write-Host "`n=== Step 2/8: Bootstrapping Production S3 Remote State Backend & DynamoDB Lock ===" -ForegroundColor Cyan
+Write-Host "`n=== Step 2/8: Bootstrapping Production S3 Remote State Backend ===" -ForegroundColor Cyan
 $ACCOUNT_ID = aws sts get-caller-identity --query "Account" --output text
 if ($LASTEXITCODE -ne 0 -or -not $ACCOUNT_ID) {
     throw "Unable to verify AWS CLI credentials. Run 'aws configure' first."
 }
 $STATE_BUCKET = "enterprise-cspm-tfstate-$ACCOUNT_ID"
-$LOCK_TABLE = "enterprise-cspm-tfstate-lock"
 
 if (-not (Test-AwsResource @("s3api", "head-bucket", "--bucket", $STATE_BUCKET))) {
     aws s3api create-bucket --bucket $STATE_BUCKET --region ap-south-1 --create-bucket-configuration LocationConstraint=ap-south-1 | Out-Null
@@ -38,20 +37,6 @@ if (-not (Test-AwsResource @("s3api", "head-bucket", "--bucket", $STATE_BUCKET))
     Write-Host "[OK] Created encrypted S3 Remote State Bucket: $STATE_BUCKET" -ForegroundColor Green
 } else {
     Write-Host "[OK] Using existing S3 Remote State Bucket: $STATE_BUCKET" -ForegroundColor Green
-}
-
-if (-not (Test-AwsResource @("dynamodb", "describe-table", "--table-name", $LOCK_TABLE, "--region", "ap-south-1"))) {
-    aws dynamodb create-table `
-        --table-name $LOCK_TABLE `
-        --attribute-definitions AttributeName=LockID,AttributeType=S `
-        --key-schema AttributeName=LockID,KeyType=HASH `
-        --billing-mode PAY_PER_REQUEST `
-        --region ap-south-1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Failed to create DynamoDB lock table: $LOCK_TABLE" }
-    aws dynamodb wait table-exists --table-name $LOCK_TABLE --region ap-south-1
-    Write-Host "[OK] Created DynamoDB State Lock Table: $LOCK_TABLE" -ForegroundColor Green
-} else {
-    Write-Host "[OK] Using existing DynamoDB State Lock Table: $LOCK_TABLE" -ForegroundColor Green
 }
 
 Write-Host "`n=== Step 3/8: Deploying AWS Infrastructure with Remote S3 State ===" -ForegroundColor Cyan

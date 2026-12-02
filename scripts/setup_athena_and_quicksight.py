@@ -53,43 +53,62 @@ def create_athena_views():
 
 
 def ensure_quicksight_subscription(account_id: str, notification_email: str | None):
-    """Checks if QuickSight is active; if not and email is supplied, activates Enterprise subscription."""
-    try:
-        resp = qs.list_users(AwsAccountId=account_id, Namespace="default")
-        if resp.get("UserList"):
-            return
-    except ClientError as exc:
-        if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+    """Waits for any previous subscription deletion to complete, then activates and polls until ACCOUNT_CREATED."""
+    for _ in range(30):
+        try:
+            sub = qs.describe_account_subscription(AwsAccountId=account_id)["AccountInfo"]
+            status = sub.get("AccountSubscriptionStatus", "")
+            if status == "ACCOUNT_CREATED":
+                print(f"[OK] QuickSight Account Subscription is ACTIVE ({sub.get('AccountName')}).")
+                return
+            if status in ("DELETING", "UNSUBSCRIBED"):
+                print(f"[WAIT] Previous QuickSight subscription is in {status} state. Waiting 5s...")
+                time.sleep(5)
+                continue
+            print(f"[WAIT] QuickSight subscription status: {status}. Waiting 5s...")
+            time.sleep(5)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ResourceNotFoundException":
+                break
             raise
 
     if not notification_email:
         raise RuntimeError(
-            "QuickSight subscription is not active in this account. "
-            "Re-run with --notification-email <your-email> to activate automatically."
+            "QuickSight subscription is not active. Re-run with --notification-email <your-email>."
         )
 
-    print(f"[INFO] Activating QuickSight Enterprise subscription for account {account_id}...")
-    qs.create_account_subscription(
-        Edition="ENTERPRISE",
-        AuthenticationMethod="IAM_AND_QUICKSIGHT",
-        AwsAccountId=account_id,
-        AccountName=f"{PROJECT_PREFIX}-{account_id}",
-        NotificationEmail=notification_email
-    )
+    print(f"[INFO] Creating QuickSight Enterprise subscription for account {account_id}...")
+    try:
+        qs.create_account_subscription(
+            Edition="ENTERPRISE",
+            AuthenticationMethod="IAM_AND_QUICKSIGHT",
+            AwsAccountId=account_id,
+            AccountName=f"{PROJECT_PREFIX}-{account_id}",
+            NotificationEmail=notification_email
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] not in ("ResourceExistsException", "ConflictException"):
+            raise
 
-    for _ in range(20):
+    for _ in range(40):
         try:
-            resp = qs.list_users(AwsAccountId=account_id, Namespace="default")
-            if resp.get("UserList"):
-                print("[OK] QuickSight Enterprise subscription is now ACTIVE.")
-                return
+            sub = qs.describe_account_subscription(AwsAccountId=account_id)["AccountInfo"]
+            status = sub.get("AccountSubscriptionStatus", "")
+            if status == "ACCOUNT_CREATED":
+                users = qs.list_users(AwsAccountId=account_id, Namespace="default").get("UserList", [])
+                if users:
+                    print("[OK] QuickSight Enterprise subscription is now ACTIVE and admin user is ready.")
+                    return
+            print(f"[WAIT] Provisioning QuickSight subscription ({status})... Waiting 5s")
         except ClientError:
             pass
-        time.sleep(3)
+        time.sleep(5)
+
+    raise RuntimeError("Timed out waiting for QuickSight account subscription to reach ACCOUNT_CREATED.")
 
 
 def ensure_quicksight_service_roles_and_policies(account_id: str, kms_arn: str):
-    """Creates QuickSight IAM service roles if absent and attaches AWS managed + S3/KMS/Athena policies."""
+    """Creates QuickSight IAM service roles and attaches Athena, S3, Glue, and KMS policies."""
     lake_bucket = f"{PROJECT_PREFIX}-data-lake-{account_id}"
     reports_bucket = f"{PROJECT_PREFIX}-reports-{account_id}"
 
@@ -105,6 +124,14 @@ def ensure_quicksight_service_roles_and_policies(account_id: str, kms_arn: str):
     inline_policy = {
         "Version": "2012-10-17",
         "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": [
+                    "s3:ListAllMyBuckets",
+                    "s3:GetBucketLocation"
+                ],
+                "Resource": "*"
+            },
             {
                 "Effect": "Allow",
                 "Action": [
@@ -269,12 +296,11 @@ def create_or_recreate_datasource(account_id: str, users: list) -> str:
     ds_id = f"{PROJECT_PREFIX}-athena-ds"
     perms = build_permissions(users, "DATASOURCE")
 
-    for attempt in range(1, 4):
+    while True:
         try:
             existing = qs.describe_data_source(AwsAccountId=account_id, DataSourceId=ds_id)["DataSource"]
             status = existing.get("Status", "")
             if "FAILED" in status:
-                print(f"[WARN] DataSource {ds_id} in {status}. Deleting before retry {attempt}...")
                 qs.delete_data_source(AwsAccountId=account_id, DataSourceId=ds_id)
                 time.sleep(5)
             elif status == "CREATION_SUCCESSFUL":
@@ -307,14 +333,13 @@ def create_or_recreate_datasource(account_id: str, users: list) -> str:
                 return ds_arn
             if status == "CREATION_FAILED":
                 err_info = ds_info.get("ErrorInfo", {})
-                if attempt < 3:
-                    print(f"[WARN] Attempt {attempt} failed ({err_info.get('Message')}). Waiting 10s...")
-                    time.sleep(10)
-                    break
-                raise RuntimeError(f"DataSource creation failed: {err_info}")
+                print(f"\n[ACTION REQUIRED] QuickSight service role binding needs one-time activation in QuickSight:")
+                print(f"1. Open: https://{REGION}.quicksight.aws.amazon.com/sn/admin#security")
+                print(f"2. Under 'QuickSight access to AWS services' -> Manage -> Check 'Amazon Athena' & 'Amazon S3'")
+                print(f"3. Select buckets: enterprise-cspm-data-lake-{account_id} & enterprise-cspm-reports-{account_id} -> Save")
+                input("Press ENTER here after clicking Save in QuickSight to automatically continue...")
+                break
             time.sleep(2)
-
-    raise RuntimeError("Unable to create QuickSight Athena DataSource after 3 attempts.")
 
 
 def create_or_refresh_spice_dataset(account_id: str, users: list, ds_arn: str, dataset_id: str, name: str, table_name: str, columns: list) -> str:

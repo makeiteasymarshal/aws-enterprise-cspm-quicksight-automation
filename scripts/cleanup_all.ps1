@@ -11,7 +11,6 @@ Set-Location $ROOT
 
 $ACCOUNT_ID = aws sts get-caller-identity --query "Account" --output text
 $STATE_BUCKET = "enterprise-cspm-tfstate-$ACCOUNT_ID"
-$LOCK_TABLE = "enterprise-cspm-tfstate-lock"
 
 $pyExe = Get-ChildItem -Path "$env:LOCALAPPDATA\Programs\Python", "C:\Python*", "C:\Program Files\Python*" -Filter "python.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
 
@@ -43,7 +42,7 @@ terraform destroy -auto-approve `
     -var="demo_owner_recipient_email=$Email"
 if ($LASTEXITCODE -ne 0) { throw "Terraform destroy encountered an error." }
 
-Write-Host "`n=== Step 4/4: Cleaning Up Remote S3 State Bucket & DynamoDB Lock Table ===" -ForegroundColor Cyan
+Write-Host "`n=== Step 4/4: Cleaning Up Remote S3 State Bucket ===" -ForegroundColor Cyan
 if ($pyExe) {
     & $pyExe -c "
 import boto3
@@ -57,7 +56,6 @@ except Exception as e:
     print('[SKIP] Remote State Bucket cleanup:', e)
 "
 }
-aws dynamodb delete-table --table-name $LOCK_TABLE --region ap-south-1 *> $null
 
 Set-Location $ROOT
 Remove-Item -Path "response_*.json" -ErrorAction SilentlyContinue

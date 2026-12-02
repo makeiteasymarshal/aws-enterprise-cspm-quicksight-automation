@@ -2,10 +2,10 @@
   required_version = ">= 1.5.0"
 
   backend "s3" {
-    key            = "prod/enterprise-cspm.tfstate"
-    region         = "ap-south-1"
-    dynamodb_table = "enterprise-cspm-tfstate-lock"
-    encrypt        = true
+    key          = "prod/enterprise-cspm.tfstate"
+    region       = "ap-south-1"
+    use_lockfile = true
+    encrypt      = true
   }
 
   required_providers {
