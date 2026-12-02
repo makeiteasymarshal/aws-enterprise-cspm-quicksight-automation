@@ -1,0 +1,19 @@
+# Terraform local cache, state & builds
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan
+terraform/builds/
+.terraform.lock.hcl
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# AWS CLI test outputs & OS files
+response_*.json
+.DS_Store
+Thumbs.db
