@@ -5,7 +5,7 @@
     [switch]$KeepQuickSightSubscription
 )
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 $ROOT = Split-Path -Parent $PSScriptRoot
 Set-Location $ROOT
 
@@ -30,17 +30,18 @@ foreach ($v in @("vw_cspm_latest_findings", "vw_cspm_account_severity_summary", 
         --query-string "DROP VIEW IF EXISTS enterprise_cspm_db.$v" `
         --query-execution-context Database=enterprise_cspm_db `
         --work-group enterprise-cspm-workgroup `
-        --region ap-south-1 2>$null | Out-Null
+        --region ap-south-1 *> $null
 }
 Start-Sleep -Seconds 4
 
 Write-Host "`n=== Step 3/4: Destroying All Terraform AWS Infrastructure ===" -ForegroundColor Cyan
 Set-Location "$ROOT\terraform"
-terraform init -reconfigure -input=false -backend-config="bucket=$STATE_BUCKET" 2>$null
+terraform init -reconfigure -input=false -backend-config="bucket=$STATE_BUCKET" *> $null
 terraform destroy -auto-approve `
     -var="sender_email=$Email" `
     -var="security_team_email=$Email" `
     -var="demo_owner_recipient_email=$Email"
+if ($LASTEXITCODE -ne 0) { throw "Terraform destroy encountered an error." }
 
 Write-Host "`n=== Step 4/4: Cleaning Up Remote S3 State Bucket & DynamoDB Lock Table ===" -ForegroundColor Cyan
 if ($pyExe) {
@@ -56,7 +57,7 @@ except Exception as e:
     print('[SKIP] Remote State Bucket cleanup:', e)
 "
 }
-aws dynamodb delete-table --table-name $LOCK_TABLE --region ap-south-1 2>$null | Out-Null
+aws dynamodb delete-table --table-name $LOCK_TABLE --region ap-south-1 *> $null
 
 Set-Location $ROOT
 Remove-Item -Path "response_*.json" -ErrorAction SilentlyContinue
