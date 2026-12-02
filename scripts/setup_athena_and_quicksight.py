@@ -18,11 +18,13 @@ athena = boto3.client("athena", region_name=REGION)
 qs = boto3.client("quicksight", region_name=REGION)
 
 
-def get_account_and_kms():
+def get_account_kms_and_qs_role():
     account_id = sts.get_caller_identity()["Account"]
     alias_resp = kms.describe_key(KeyId=f"alias/{PROJECT_PREFIX}-cmk")
     kms_arn = alias_resp["KeyMetadata"]["Arn"]
-    return account_id, kms_arn
+    role_resp = iam.get_role(RoleName=f"{PROJECT_PREFIX}-quicksight-athena-role")
+    qs_role_arn = role_resp["Role"]["Arn"]
+    return account_id, kms_arn, qs_role_arn
 
 
 def create_athena_views():
@@ -53,7 +55,7 @@ def create_athena_views():
 
 
 def ensure_quicksight_subscription(account_id: str, notification_email: str | None):
-    """Waits for any previous subscription deletion to complete, then activates and polls until ACCOUNT_CREATED."""
+    """Activates QuickSight Enterprise subscription if absent and polls until ACCOUNT_CREATED."""
     for _ in range(30):
         try:
             sub = qs.describe_account_subscription(AwsAccountId=account_id)["AccountInfo"]
@@ -107,129 +109,7 @@ def ensure_quicksight_subscription(account_id: str, notification_email: str | No
     raise RuntimeError("Timed out waiting for QuickSight account subscription to reach ACCOUNT_CREATED.")
 
 
-def ensure_quicksight_service_roles_and_policies(account_id: str, kms_arn: str):
-    """Creates QuickSight IAM service roles and attaches Athena, S3, Glue, and KMS policies."""
-    lake_bucket = f"{PROJECT_PREFIX}-data-lake-{account_id}"
-    reports_bucket = f"{PROJECT_PREFIX}-reports-{account_id}"
-
-    trust_policy = {
-        "Version": "2012-10-17",
-        "Statement": [{
-            "Effect": "Allow",
-            "Principal": {"Service": "quicksight.amazonaws.com"},
-            "Action": "sts:AssumeRole"
-        }]
-    }
-
-    inline_policy = {
-        "Version": "2012-10-17",
-        "Statement": [
-            {
-                "Effect": "Allow",
-                "Action": [
-                    "s3:ListAllMyBuckets",
-                    "s3:GetBucketLocation"
-                ],
-                "Resource": "*"
-            },
-            {
-                "Effect": "Allow",
-                "Action": [
-                    "s3:GetObject",
-                    "s3:ListBucket",
-                    "s3:GetBucketLocation",
-                    "s3:PutObject",
-                    "s3:AbortMultipartUpload",
-                    "s3:ListBucketMultipartUploads"
-                ],
-                "Resource": [
-                    f"arn:aws:s3:::{lake_bucket}",
-                    f"arn:aws:s3:::{lake_bucket}/*",
-                    f"arn:aws:s3:::{reports_bucket}",
-                    f"arn:aws:s3:::{reports_bucket}/*"
-                ]
-            },
-            {
-                "Effect": "Allow",
-                "Action": [
-                    "kms:Decrypt",
-                    "kms:Encrypt",
-                    "kms:GenerateDataKey*",
-                    "kms:DescribeKey"
-                ],
-                "Resource": [kms_arn]
-            },
-            {
-                "Effect": "Allow",
-                "Action": [
-                    "athena:BatchGetQueryExecution",
-                    "athena:GetQueryExecution",
-                    "athena:GetQueryResults",
-                    "athena:GetQueryResultsStream",
-                    "athena:ListQueryExecutions",
-                    "athena:StartQueryExecution",
-                    "athena:StopQueryExecution",
-                    "athena:GetWorkGroup",
-                    "athena:GetDataCatalog"
-                ],
-                "Resource": "*"
-            },
-            {
-                "Effect": "Allow",
-                "Action": [
-                    "glue:GetDatabase",
-                    "glue:GetDatabases",
-                    "glue:GetTable",
-                    "glue:GetTables",
-                    "glue:GetPartition",
-                    "glue:GetPartitions"
-                ],
-                "Resource": "*"
-            }
-        ]
-    }
-
-    required_roles = [
-        "aws-quicksight-service-role-v0",
-        "aws-quicksight-s3-consumers-role-v0"
-    ]
-
-    created_any = False
-    for role_name in required_roles:
-        try:
-            iam.get_role(RoleName=role_name)
-        except ClientError as exc:
-            if exc.response["Error"]["Code"] == "NoSuchEntity":
-                iam.create_role(
-                    Path="/service-role/",
-                    RoleName=role_name,
-                    AssumeRolePolicyDocument=json.dumps(trust_policy),
-                    Description=f"QuickSight service role ({role_name})"
-                )
-                print(f"[OK] Created IAM service role: /service-role/{role_name}")
-                created_any = True
-            else:
-                raise
-
-        try:
-            iam.attach_role_policy(
-                RoleName=role_name,
-                PolicyArn="arn:aws:iam::aws:policy/service-role/AWSQuickSightAthenaAccess"
-            )
-        except ClientError:
-            pass
-
-        iam.put_role_policy(
-            RoleName=role_name,
-            PolicyName="EnterpriseCSPMQuickSightAccess",
-            PolicyDocument=json.dumps(inline_policy)
-        )
-        print(f"[OK] Attached AWSQuickSightAthenaAccess + S3/KMS inline policy to: {role_name}")
-
-    if created_any:
-        print("[INFO] Waiting 15 seconds for IAM role propagation...")
-        time.sleep(15)
-
+def register_kms_in_quicksight(account_id: str, kms_arn: str):
     try:
         qs.update_key_registration(
             AwsAccountId=account_id,
@@ -292,15 +172,16 @@ def build_permissions(users: list, resource_type: str) -> list:
     return grants
 
 
-def create_or_recreate_datasource(account_id: str, users: list) -> str:
+def create_or_recreate_datasource(account_id: str, users: list, qs_role_arn: str) -> str:
     ds_id = f"{PROJECT_PREFIX}-athena-ds"
     perms = build_permissions(users, "DATASOURCE")
 
-    while True:
+    for attempt in range(1, 4):
         try:
             existing = qs.describe_data_source(AwsAccountId=account_id, DataSourceId=ds_id)["DataSource"]
             status = existing.get("Status", "")
             if "FAILED" in status:
+                print(f"[WARN] Cleaning up previous failed DataSource before attempt {attempt}...")
                 qs.delete_data_source(AwsAccountId=account_id, DataSourceId=ds_id)
                 time.sleep(5)
             elif status == "CREATION_SUCCESSFUL":
@@ -320,7 +201,12 @@ def create_or_recreate_datasource(account_id: str, users: list) -> str:
             DataSourceId=ds_id,
             Name="Enterprise-CSPM-Athena-Source",
             Type="ATHENA",
-            DataSourceParameters={"AthenaParameters": {"WorkGroup": WORKGROUP}},
+            DataSourceParameters={
+                "AthenaParameters": {
+                    "WorkGroup": WORKGROUP,
+                    "RoleArn": qs_role_arn
+                }
+            },
             Permissions=perms
         )
         ds_arn = resp["Arn"]
@@ -329,17 +215,18 @@ def create_or_recreate_datasource(account_id: str, users: list) -> str:
             ds_info = qs.describe_data_source(AwsAccountId=account_id, DataSourceId=ds_id)["DataSource"]
             status = ds_info.get("Status")
             if status == "CREATION_SUCCESSFUL":
-                print(f"[OK] Created & Verified QuickSight Athena Data Source: {ds_id}")
+                print(f"[OK] Created & Verified QuickSight Athena Data Source using RoleArn: {ds_id}")
                 return ds_arn
             if status == "CREATION_FAILED":
                 err_info = ds_info.get("ErrorInfo", {})
-                print(f"\n[ACTION REQUIRED] QuickSight service role binding needs one-time activation in QuickSight:")
-                print(f"1. Open: https://{REGION}.quicksight.aws.amazon.com/sn/admin#security")
-                print(f"2. Under 'QuickSight access to AWS services' -> Manage -> Check 'Amazon Athena' & 'Amazon S3'")
-                print(f"3. Select buckets: enterprise-cspm-data-lake-{account_id} & enterprise-cspm-reports-{account_id} -> Save")
-                input("Press ENTER here after clicking Save in QuickSight to automatically continue...")
-                break
+                if attempt < 3:
+                    print(f"[WARN] Attempt {attempt} failed ({err_info.get('Message')}). Retrying in 10s...")
+                    time.sleep(10)
+                    break
+                raise RuntimeError(f"DataSource creation failed: {err_info}")
             time.sleep(2)
+
+    raise RuntimeError("Unable to create QuickSight Athena DataSource after 3 attempts.")
 
 
 def create_or_refresh_spice_dataset(account_id: str, users: list, ds_arn: str, dataset_id: str, name: str, table_name: str, columns: list) -> str:
@@ -590,14 +477,14 @@ def main():
     parser.add_argument("--notification-email", default=None, help="Email address for initial QuickSight activation if needed")
     args = parser.parse_args()
 
-    account_id, kms_arn = get_account_and_kms()
-    print(f"Account ID: {account_id} | KMS CMK: {kms_arn}")
+    account_id, kms_arn, qs_role_arn = get_account_kms_and_qs_role()
+    print(f"Account ID: {account_id} | QuickSight Athena Role: {qs_role_arn}")
 
     create_athena_views()
     ensure_quicksight_subscription(account_id, args.notification_email)
-    ensure_quicksight_service_roles_and_policies(account_id, kms_arn)
+    register_kms_in_quicksight(account_id, kms_arn)
     users = get_all_quicksight_users(account_id)
-    ds_arn = create_or_recreate_datasource(account_id, users)
+    ds_arn = create_or_recreate_datasource(account_id, users, qs_role_arn)
 
     findings_cols = [
         {"Name": "finding_id", "Type": "STRING"},

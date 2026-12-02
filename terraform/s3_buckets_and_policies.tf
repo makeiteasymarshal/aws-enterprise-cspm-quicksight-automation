@@ -190,7 +190,8 @@ resource "aws_s3_bucket_policy" "cspm_lake_policy" {
         Principal = {
           AWS = [
             aws_iam_role.firehose_role.arn,
-            aws_iam_role.cspm_lambda_role.arn
+            aws_iam_role.cspm_lambda_role.arn,
+            aws_iam_role.quicksight_athena_role.arn
           ]
         }
         Action = [
@@ -325,7 +326,8 @@ resource "aws_s3_bucket_policy" "reports_policy" {
         Effect = "Allow"
         Principal = {
           AWS = [
-            aws_iam_role.cspm_lambda_role.arn
+            aws_iam_role.cspm_lambda_role.arn,
+            aws_iam_role.quicksight_athena_role.arn
           ]
         }
         Action = [
@@ -368,5 +370,6 @@ resource "aws_s3_bucket_policy" "reports_policy" {
     ]
   })
 }
+
 
 
