@@ -1,6 +1,8 @@
 ﻿param(
     [Parameter(Mandatory=$true)]
-    [string]$Email
+    [string]$Email,
+
+    [switch]$UpgradeSystemTools
 )
 
 $ErrorActionPreference = "Continue"
@@ -13,13 +15,33 @@ function Test-AwsResource {
     return ($LASTEXITCODE -eq 0)
 }
 
-Write-Host "=== Step 1/8: Verifying Python 3.12 & Boto3 ===" -ForegroundColor Cyan
-$pyExe = Get-ChildItem -Path "$env:LOCALAPPDATA\Programs\Python", "C:\Python*", "C:\Program Files\Python*" -Filter "python.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
-if (-not $pyExe) {
-    throw "Python 3.12 not found. Install Python 3.12 first."
+Write-Host "=== Step 1/8: Auto-Updating Python, Boto3, AWS CLI & Checking Tool Versions ===" -ForegroundColor Cyan
+
+if ($UpgradeSystemTools -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+    Write-Host "[INFO] Checking for AWS CLI & Terraform updates via winget..." -ForegroundColor Yellow
+    winget upgrade --id Amazon.AWSCLI --silent --accept-package-agreements --accept-source-agreements *> $null
+    winget upgrade --id Hashicorp.Terraform --silent --accept-package-agreements --accept-source-agreements *> $null
 }
-& $pyExe -m pip install --quiet boto3 *> $null
-Write-Host "[OK] Using Python: $pyExe" -ForegroundColor Green
+
+# Automatically pick the newest installed Python version (e.g., Python 3.14 / 3.13 / 3.12)
+$pyExe = Get-ChildItem -Path "$env:LOCALAPPDATA\Programs\Python", "C:\Python*", "C:\Program Files\Python*" -Filter "python.exe" -Recurse -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -notmatch "WindowsApps" } |
+    Sort-Object FullName -Descending |
+    Select-Object -First 1 -ExpandProperty FullName
+
+if (-not $pyExe) {
+    throw "Python 3.x not found. Install Python from python.org first."
+}
+
+Write-Host "[INFO] Upgrading pip, boto3, and botocore to latest versions..." -ForegroundColor Yellow
+& $pyExe -m pip install --upgrade pip boto3 botocore --quiet *> $null
+
+$pyVer = & $pyExe --version
+$awsVer = (aws --version 2>&1).ToString().Split(" ")[0]
+$tfVer = (terraform -version | Select-Object -First 1)
+Write-Host "[OK] Python    : $pyVer ($pyExe)" -ForegroundColor Green
+Write-Host "[OK] AWS CLI   : $awsVer" -ForegroundColor Green
+Write-Host "[OK] Terraform : $tfVer" -ForegroundColor Green
 
 Write-Host "`n=== Step 2/8: Bootstrapping Production S3 Remote State Backend ===" -ForegroundColor Cyan
 $ACCOUNT_ID = aws sts get-caller-identity --query "Account" --output text
@@ -39,10 +61,10 @@ if (-not (Test-AwsResource @("s3api", "head-bucket", "--bucket", $STATE_BUCKET))
     Write-Host "[OK] Using existing S3 Remote State Bucket: $STATE_BUCKET" -ForegroundColor Green
 }
 
-Write-Host "`n=== Step 3/8: Deploying AWS Infrastructure with Remote S3 State ===" -ForegroundColor Cyan
+Write-Host "`n=== Step 3/8: Upgrading Terraform Providers & Deploying AWS Infrastructure ===" -ForegroundColor Cyan
 Set-Location "$ROOT\terraform"
-terraform init -reconfigure -input=false -backend-config="bucket=$STATE_BUCKET"
-if ($LASTEXITCODE -ne 0) { throw "Terraform init failed." }
+terraform init -reconfigure -upgrade -input=false -backend-config="bucket=$STATE_BUCKET"
+if ($LASTEXITCODE -ne 0) { throw "Terraform init/upgrade failed." }
 
 terraform apply -auto-approve `
     -var="sender_email=$Email" `
